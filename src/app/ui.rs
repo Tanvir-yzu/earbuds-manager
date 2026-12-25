@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::theme::{install_fallback_fonts, AppTheme};
+use super::theme::{
+    accent_color, install_fallback_fonts, muted_text_color, success_color, AppTheme,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -245,20 +247,41 @@ impl EarbudsApp {
         }
     }
 
+    fn muted(ui: &egui::Ui) -> egui::Color32 {
+        muted_text_color(ui.visuals().dark_mode)
+    }
+
+    fn accent(ui: &egui::Ui) -> egui::Color32 {
+        accent_color(ui.visuals().dark_mode)
+    }
+
+    fn success(ui: &egui::Ui) -> egui::Color32 {
+        success_color(ui.visuals().dark_mode)
+    }
+
     fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-        ui.heading(title);
-
-        ui.label(egui::RichText::new(subtitle).color(egui::Color32::GRAY));
-
+        ui.label(egui::RichText::new(title).size(24.0).strong());
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(subtitle).size(13.5).color(Self::muted(ui)));
         ui.add_space(16.0);
     }
 
     fn card<R>(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        egui::Frame::group(ui.style())
+        let visuals = ui.visuals().clone();
+        egui::Frame::new()
+            .fill(visuals.faint_bg_color)
+            .stroke(visuals.widgets.noninteractive.bg_stroke)
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
-                ui.set_min_width(160.0);
-                ui.heading(title);
-                ui.add_space(8.0);
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(12.5)
+                        .strong()
+                        .color(Self::muted(ui)),
+                );
+                ui.add_space(10.0);
                 add_contents(ui)
             })
             .inner
@@ -267,98 +290,110 @@ impl EarbudsApp {
     // SIDEBAR
 
     fn sidebar(&mut self, ctx: &egui::Context) {
+        let sidebar_fill = ctx.style().visuals.window_fill;
+
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(220.0)
+            .exact_width(232.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(sidebar_fill)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 16,
+                        bottom: 14,
+                    }),
+            )
             .show(ctx, |ui| {
-                ui.add_space(12.0);
-
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("🎧").size(28.0));
+                    let badge_fill = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(34, 52, 86)
+                    } else {
+                        egui::Color32::from_rgb(224, 235, 255)
+                    };
+                    egui::Frame::new()
+                        .fill(badge_fill)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("🎧").size(22.0));
+                        });
+
+                    ui.add_space(4.0);
 
                     ui.vertical(|ui| {
-                        ui.heading("Earbuds");
-
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new("Earbuds").size(18.0).strong());
                         ui.label(
                             egui::RichText::new("MANAGER")
-                                .small()
-                                .color(egui::Color32::GRAY),
+                                .size(10.0)
+                                .strong()
+                                .color(Self::muted(ui)),
                         );
                     });
                 });
 
-                ui.add_space(24.0);
-                ui.separator();
-                ui.add_space(12.0);
+                ui.add_space(22.0);
 
-                ui.label(
-                    egui::RichText::new("WORKSPACE")
-                        .small()
-                        .strong()
-                        .color(egui::Color32::GRAY),
-                );
+                let section = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(10.5)
+                            .strong()
+                            .color(Self::muted(ui)),
+                    );
+                };
 
-                ui.add_space(8.0);
-
+                section(ui, "WORKSPACE");
+                ui.add_space(4.0);
                 self.nav(ui, "▦", "Dashboard", Page::Dashboard);
                 self.nav(ui, "◈", "Devices", Page::Devices);
 
-                ui.add_space(18.0);
+                ui.add_space(16.0);
 
-                ui.label(
-                    egui::RichText::new("AUDIO CONTROL")
-                        .small()
-                        .strong()
-                        .color(egui::Color32::GRAY),
-                );
-
-                ui.add_space(8.0);
-
+                section(ui, "AUDIO CONTROL");
+                ui.add_space(4.0);
                 self.nav(ui, "♫", "Audio", Page::Audio);
                 self.nav(ui, "◉", "ANC & Transparency", Page::Anc);
                 self.nav(ui, "≋", "Equalizer", Page::Equalizer);
 
-                ui.add_space(18.0);
+                ui.add_space(16.0);
 
-                ui.label(
-                    egui::RichText::new("DEVICE MANAGEMENT")
-                        .small()
-                        .strong()
-                        .color(egui::Color32::GRAY),
-                );
-
-                ui.add_space(8.0);
-
+                section(ui, "DEVICE MANAGEMENT");
+                ui.add_space(4.0);
                 self.nav(ui, "▤", "Battery", Page::Battery);
                 self.nav(ui, "⌘", "Touch Controls", Page::Touch);
                 self.nav(ui, "↻", "Firmware", Page::Firmware);
 
-                ui.add_space(18.0);
+                ui.add_space(16.0);
 
                 self.nav(ui, "⚙", "Settings", Page::Settings);
 
-                ui.add_space(20.0);
-                ui.separator();
-
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Version 0.4.0")
-                            .small()
-                            .color(egui::Color32::GRAY),
+                            .size(11.0)
+                            .color(Self::muted(ui)),
                     );
-
-                    ui.label("Rust Desktop Edition");
+                    ui.label(
+                        egui::RichText::new("Rust Desktop Edition")
+                            .size(12.0)
+                            .color(Self::muted(ui)),
+                    );
+                    ui.add_space(6.0);
+                    ui.separator();
                 });
             });
     }
 
     fn nav(&mut self, ui: &mut egui::Ui, icon: &str, label: &str, page: Page) {
         let selected = self.page == page;
+        let text = egui::RichText::new(format!("{icon}   {label}")).size(14.0);
+        let button = egui::Button::selectable(selected, text);
 
-        if ui
-            .selectable_label(selected, format!("{icon}   {label}"))
-            .clicked()
-        {
+        if ui.add_sized([ui.available_width(), 36.0], button).clicked() {
             self.page = page;
         }
     }
@@ -366,42 +401,76 @@ impl EarbudsApp {
     // TOPBAR
 
     fn topbar(&mut self, ctx: &egui::Context) {
+        let dark = ctx.style().visuals.dark_mode;
         let (connection_text, connection_color) = match self.selected().map(|d| d.connected) {
-            Some(Some(true)) => ("● Connected", egui::Color32::from_rgb(76, 175, 80)),
-            Some(Some(false)) => ("○ Not connected", egui::Color32::GRAY),
-            _ => ("● Connection status unknown", egui::Color32::GRAY),
+            Some(Some(true)) => ("● Connected", success_color(dark)),
+            Some(Some(false)) => ("○ Not connected", muted_text_color(dark)),
+            _ => ("● Connection status unknown", muted_text_color(dark)),
         };
 
-        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
-            ui.add_space(5.0);
+        egui::TopBottomPanel::top("topbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin {
+                        left: 20,
+                        right: 20,
+                        top: 12,
+                        bottom: 12,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(self.title()).size(20.0).strong());
 
-            ui.horizontal(|ui| {
-                ui.heading(self.title());
+                    let badge_fill = if dark {
+                        egui::Color32::from_rgb(28, 42, 68)
+                    } else {
+                        egui::Color32::from_rgb(224, 235, 255)
+                    };
+                    egui::Frame::new()
+                        .fill(badge_fill)
+                        .corner_radius(egui::CornerRadius::same(20))
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("BLUETOOTH SCANNER")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Self::accent(ui)),
+                            );
+                        });
 
-                ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("◐  Theme").clicked() {
+                            self.theme.toggle();
+                            self.theme.apply(ctx);
+                        }
 
-                ui.label(
-                    egui::RichText::new("BLUETOOTH SCANNER")
-                        .small()
-                        .color(egui::Color32::YELLOW),
-                );
+                        if ui.button("⚙").clicked() {
+                            self.page = Page::Settings;
+                        }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("◐ Theme").clicked() {
-                        self.theme.toggle();
-                        self.theme.apply(ctx);
-                    }
-
-                    if ui.button("⚙").clicked() {
-                        self.page = Page::Settings;
-                    }
-
-                    ui.label(egui::RichText::new(connection_text).color(connection_color));
+                        let pill_fill = if dark {
+                            egui::Color32::from_rgb(22, 27, 37)
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        egui::Frame::new()
+                            .fill(pill_fill)
+                            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                            .corner_radius(egui::CornerRadius::same(20))
+                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(connection_text)
+                                        .size(12.5)
+                                        .color(connection_color),
+                                );
+                            });
+                    });
                 });
             });
-
-            ui.add_space(5.0);
-        });
     }
 
     // DASHBOARD
@@ -487,7 +556,7 @@ impl EarbudsApp {
                 ui.label(
                     egui::RichText::new("Controls are UI-only until device-specific integration is added.")
                         .small()
-                        .color(egui::Color32::GRAY),
+                        .color(Self::muted(ui)),
                 );
             });
         });
@@ -522,7 +591,11 @@ impl EarbudsApp {
 
         ui.add_space(12.0);
 
-        ui.label(egui::RichText::new(&self.scan_status).color(if self.scanning { egui::Color32::YELLOW } else { egui::Color32::GRAY }));
+        ui.label(
+            egui::RichText::new(&self.scan_status)
+                .size(13.0)
+                .color(if self.scanning { Self::accent(ui) } else { Self::muted(ui) }),
+        );
         if self.scanning {
             ui.spinner();
         }
@@ -536,33 +609,53 @@ impl EarbudsApp {
 
         for (index, device) in self.devices.iter().enumerate() {
             let (status_text, status_color) = match device.connected {
-                Some(true) => ("● Connected", egui::Color32::from_rgb(76, 175, 80)),
-                Some(false) => ("○ Not connected", egui::Color32::GRAY),
-                None => ("BLE advertisement detected", egui::Color32::GRAY),
+                Some(true) => ("● Connected", Self::success(ui)),
+                Some(false) => ("○ Not connected", Self::muted(ui)),
+                None => ("BLE advertisement detected", Self::muted(ui)),
             };
+            let is_selected = index == self.selected_device;
+            let visuals = ui.visuals().clone();
 
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.heading(format!("🎧 {}", device.name));
-                        ui.label(format!("{} • {}", device.brand, device.transport));
-                        ui.label(&device.address);
-                        if let Some(rssi) = device.rssi {
-                            ui.label(format!("RSSI: {rssi} dBm"));
-                        }
-                    });
+            egui::Frame::new()
+                .fill(visuals.faint_bg_color)
+                .stroke(if is_selected {
+                    egui::Stroke::new(1.5_f32, Self::accent(ui))
+                } else {
+                    visuals.widgets.noninteractive.bg_stroke
+                })
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.heading(format!("🎧 {}", device.name));
+                            ui.label(
+                                egui::RichText::new(format!("{} • {}", device.brand, device.transport))
+                                    .color(Self::muted(ui)),
+                            );
+                            ui.label(egui::RichText::new(&device.address).color(Self::muted(ui)));
+                            if let Some(rssi) = device.rssi {
+                                ui.label(
+                                    egui::RichText::new(format!("RSSI: {rssi} dBm"))
+                                        .color(Self::muted(ui)),
+                                );
+                            }
+                        });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(status_text).color(status_color));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(status_text).color(status_color));
 
-                        if ui.button("Select").clicked() {
-                            selected = index;
-                        }
+                            if is_selected {
+                                ui.add_enabled(false, egui::Button::new("Selected"));
+                            } else if ui.button("Select").clicked() {
+                                selected = index;
+                            }
+                        });
                     });
                 });
-            });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
         }
 
         self.selected_device = selected;
@@ -620,7 +713,7 @@ impl EarbudsApp {
                 }
             });
 
-            ui.label(egui::RichText::new(&self.test_tone_status).color(egui::Color32::GRAY));
+            ui.label(egui::RichText::new(&self.test_tone_status).color(Self::muted(ui)));
         });
 
         ui.add_space(12.0);
@@ -683,7 +776,7 @@ impl EarbudsApp {
             egui::RichText::new(
                 "ANC and transparency support are unknown until manufacturer-specific integration is added.",
             )
-            .color(egui::Color32::GRAY),
+            .color(Self::muted(ui)),
         );
     }
 
@@ -731,7 +824,7 @@ impl EarbudsApp {
 
         ui.label(
             egui::RichText::new("EQ sliders currently change only the UI state.")
-                .color(egui::Color32::GRAY),
+                .color(Self::muted(ui)),
         );
     }
 
@@ -801,7 +894,7 @@ impl EarbudsApp {
 
         ui.label(
             egui::RichText::new("Battery values are not fabricated; unavailable values are shown as unavailable.")
-                .color(egui::Color32::GRAY),
+                .color(Self::muted(ui)),
         );
     }
 
