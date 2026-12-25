@@ -1,11 +1,17 @@
 mod app;
-mod audio_test;
+mod audio;
 mod battery;
+mod config;
 mod devices;
+mod logging;
 
 use app::ui::EarbudsApp;
 
 fn main() -> eframe::Result<()> {
+    if let Some(path) = logging::init() {
+        logging::info("app", format!("Log file: {}", path.display()));
+    }
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 780.0])

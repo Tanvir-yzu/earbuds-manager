@@ -157,9 +157,10 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
             continue;
         };
 
-        fonts
-            .font_data
-            .insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
 
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
