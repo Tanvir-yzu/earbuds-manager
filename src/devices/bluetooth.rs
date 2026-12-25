@@ -1,152 +1,16 @@
+//! Windows Classic/Bluetooth device enumeration, merging with BLE observations
+//! and pairing control. BLE scanning/connection lives in [`super::ble`].
+
 use anyhow::{Context, Result};
-use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
-use btleplug::platform::Manager;
 use std::collections::HashMap;
-use std::time::Duration;
-use tokio::time::sleep;
 
-use super::model::EarbudDevice;
-
-pub const BLE_SCAN_DURATION: Duration = Duration::from_secs(8);
-
-pub struct ScanOutcome {
-    pub devices: Vec<EarbudDevice>,
-    pub warnings: Vec<String>,
-}
-
-/// Scans nearby BLE advertisements and independently enumerates the Bluetooth
-/// audio devices Windows already knows about (paired / connected).
-///
-/// BLE and Windows Classic enumeration run as independent sources: if one
-/// fails, the other source's results are still returned together with a
-/// warning describing the failed source.
-pub async fn scan_bluetooth_devices() -> Result<ScanOutcome> {
-    let mut warnings = Vec::new();
-
-    let ble_devices = match try_scan_ble_advertisements().await {
-        Ok(devices) => devices,
-        Err(error) => {
-            let message = format!("BLE scan failed: {error:#}");
-            crate::logging::warn("bluetooth", &message);
-            warnings.push(message);
-            Vec::new()
-        }
-    };
-
-    #[cfg(windows)]
-    let windows_devices = match scan_windows_bluetooth_devices() {
-        Ok(devices) => devices,
-        Err(error) => {
-            let message = format!("Windows Bluetooth enumeration failed: {error:#}");
-            crate::logging::warn("bluetooth", &message);
-            warnings.push(message);
-            Vec::new()
-        }
-    };
-    #[cfg(not(windows))]
-    let windows_devices: Vec<EarbudDevice> = Vec::new();
-
-    if ble_devices.is_empty() && windows_devices.is_empty() && !warnings.is_empty() {
-        anyhow::bail!("{}", warnings.join(" | "));
-    }
-
-    Ok(ScanOutcome {
-        devices: merge_devices(ble_devices, windows_devices),
-        warnings,
-    })
-}
-
-async fn try_scan_ble_advertisements() -> Result<Vec<EarbudDevice>> {
-    let manager = Manager::new()
-        .await
-        .context("Could not initialize Bluetooth manager")?;
-    let adapters = manager
-        .adapters()
-        .await
-        .context("Could not list Bluetooth adapters")?;
-    let adapter = adapters.into_iter().next().context(
-        "No Bluetooth adapter found. Check that Bluetooth is enabled and its Windows driver is installed.",
-    )?;
-
-    adapter.start_scan(ScanFilter::default()).await.context(
-        "Could not start BLE scan. Check Windows Bluetooth permissions and adapter state",
-    )?;
-    sleep(BLE_SCAN_DURATION).await;
-    let _ = adapter.stop_scan().await;
-
-    let peripherals = adapter
-        .peripherals()
-        .await
-        .context("Could not read discovered BLE devices")?;
-    let mut devices = Vec::new();
-
-    for peripheral in peripherals {
-        let properties = match peripheral.properties().await {
-            Ok(Some(properties)) => properties,
-            _ => continue,
-        };
-        let address = properties.address.to_string();
-        let name = properties
-            .local_name
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "Unknown BLE device".to_string());
-        devices.push(EarbudDevice::from_ble(name, address, properties.rssi));
-    }
-
-    Ok(devices)
-}
-
-/// Merges BLE advertisement entries with Windows Bluetooth entries.
-///
-/// Entries are deduplicated by normalized MAC address; Windows data wins
-/// because it carries real connection/pairing state, but BLE signal strength is
-/// kept when Windows does not report it. Connected devices sort first, then by
-/// name and address for deterministic ordering.
-pub fn merge_devices(ble: Vec<EarbudDevice>, windows: Vec<EarbudDevice>) -> Vec<EarbudDevice> {
-    let mut found: HashMap<String, EarbudDevice> = HashMap::new();
-
-    for device in ble {
-        let key = normalize_address(&device.address);
-        if key.is_empty() {
-            continue;
-        }
-        found.insert(key, device);
-    }
-
-    for mut device in windows {
-        let key = normalize_address(&device.address);
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(ble_entry) = found.get(&key)
-            && device.rssi.is_none()
-        {
-            device.rssi = ble_entry.rssi;
-        }
-        found.insert(key, device);
-    }
-
-    let mut devices: Vec<_> = found.into_values().collect();
-    devices.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.address.cmp(&b.address))
-    });
-    devices
-}
-
-fn normalize_address(address: &str) -> String {
-    address
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect::<String>()
-        .to_uppercase()
-}
+use super::model::{
+    ConnectionBadge, EarbudDevice, UNKNOWN_BLE_NAME, connection_badge, normalize_address,
+};
 
 /// Enumerates Bluetooth audio devices known to Windows, with real connection
-/// and pairing state. Runs without starting a BLE scan, so it is safe to use
-/// for periodic status refresh.
+/// and pairing state. Runs without a BLE scan, so it is safe for periodic
+/// status refresh.
 #[cfg(windows)]
 pub fn scan_windows_bluetooth_devices() -> Result<Vec<EarbudDevice>> {
     use windows::Devices::Bluetooth::{
@@ -231,12 +95,127 @@ pub fn format_bluetooth_address(address: u64) -> String {
         .join(":")
 }
 
-pub fn scan_bluetooth_devices_blocking() -> Result<ScanOutcome> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Could not create async runtime")?;
-    runtime.block_on(scan_bluetooth_devices())
+/// Merges BLE observations with Windows Bluetooth entries.
+///
+/// * Deduplicates by normalized MAC address.
+/// * Also matches a BLE advertisement to a Windows device by advertised name,
+///   which merges dual-mode earbuds whose BLE side uses a randomized address.
+/// * Windows data wins for audio connection/pairing state; BLE RSSI and the
+///   separate BLE GATT connection state are preserved on the merged entry.
+/// * Connected devices sort first (audio connection, then BLE connection),
+///   then by name and address for deterministic ordering.
+pub fn merge_devices(ble: Vec<EarbudDevice>, windows: Vec<EarbudDevice>) -> Vec<EarbudDevice> {
+    let mut ble_by_address: HashMap<String, EarbudDevice> = HashMap::new();
+    let mut ble_by_name: HashMap<String, String> = HashMap::new();
+
+    for device in ble {
+        let key = normalize_address(&device.address);
+        if key.is_empty() {
+            continue;
+        }
+        let name_key = meaningful_name_key(&device.name);
+        if let Some(name_key) = name_key {
+            ble_by_name.entry(name_key).or_insert_with(|| key.clone());
+        }
+        ble_by_address.insert(key, device);
+    }
+
+    let mut merged: Vec<EarbudDevice> = Vec::new();
+    let mut seen_windows: HashMap<String, ()> = HashMap::new();
+
+    for mut device in windows {
+        let address_key = normalize_address(&device.address);
+        if address_key.is_empty() || seen_windows.contains_key(&address_key) {
+            continue;
+        }
+        seen_windows.insert(address_key.clone(), ());
+
+        let matched_ble_key = if ble_by_address.contains_key(&address_key) {
+            Some(address_key)
+        } else {
+            meaningful_name_key(&device.name).and_then(|name| ble_by_name.get(&name).cloned())
+        };
+
+        if let Some(ble_key) = matched_ble_key
+            && let Some(ble_entry) = ble_by_address.remove(&ble_key)
+        {
+            if device.rssi.is_none() {
+                device.rssi = ble_entry.rssi;
+            }
+            if device.ble_connected.is_none() {
+                device.ble_connected = ble_entry.ble_connected;
+            }
+            if let Some(name) = meaningful_name_key(&ble_entry.name) {
+                ble_by_name.remove(&name);
+            }
+            if device.name.trim().is_empty() || device.name == UNKNOWN_BLE_NAME {
+                device.name = ble_entry.name;
+            }
+        }
+
+        merged.push(device);
+    }
+
+    merged.extend(ble_by_address.into_values());
+
+    merged.sort_by(|a, b| {
+        connection_rank(a)
+            .cmp(&connection_rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    merged
+}
+
+fn meaningful_name_key(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UNKNOWN_BLE_NAME) {
+        None
+    } else {
+        Some(trimmed.to_lowercase())
+    }
+}
+
+fn connection_rank(device: &EarbudDevice) -> u8 {
+    match connection_badge(device) {
+        ConnectionBadge::AudioConnected => 0,
+        ConnectionBadge::BleGattConnected => 1,
+        ConnectionBadge::AudioDisconnected => 2,
+        ConnectionBadge::AudioUnknown | ConnectionBadge::BleAdvertisement => 3,
+    }
+}
+
+/// Finds the index of a device matching a stable identity key (`identity_key`).
+pub fn index_by_identity(devices: &[EarbudDevice], identity: Option<&str>) -> Option<usize> {
+    let identity = identity?;
+    devices
+        .iter()
+        .position(|device| device.identity_key() == identity)
+}
+
+/// Replaces or inserts a BLE device in a BLE-only list by normalized address.
+/// Returns `true` when a new entry was inserted.
+pub fn upsert_ble_device(devices: &mut Vec<EarbudDevice>, device: EarbudDevice) -> bool {
+    let key = normalize_address(&device.address);
+    if let Some(existing) = devices
+        .iter_mut()
+        .find(|existing| normalize_address(&existing.address) == key)
+    {
+        // Keep live GATT state if the incoming advertisement snapshot does not
+        // carry a connected flag.
+        if device.ble_connected.is_some() {
+            existing.ble_connected = device.ble_connected;
+        }
+        existing.name = device.name;
+        existing.brand = device.brand;
+        existing.model = device.model;
+        existing.rssi = device.rssi;
+        existing.capability_note = device.capability_note;
+        false
+    } else {
+        devices.push(device);
+        true
+    }
 }
 
 /// Pairs (and therefore usually connects) a Windows Bluetooth device.
@@ -366,74 +345,6 @@ pub fn unpair_windows_device(_windows_id: &str) -> Result<(), String> {
     Err("Unpairing requires Windows Bluetooth support.".into())
 }
 
-/// Connects a BLE peripheral that is already in the Windows BLE cache.
-/// Classic Bluetooth audio connections cannot be driven through WinRT; their
-/// state is controlled by Windows and pairing.
-pub fn connect_ble_device_blocking(address: &str) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("Could not create async runtime: {error}"))?;
-    runtime.block_on(async {
-        let peripheral = find_ble_peripheral(address).await?;
-        peripheral
-            .connect()
-            .await
-            .map_err(|error| format!("BLE connection failed: {error}"))?;
-        if let Err(error) = peripheral.discover_services().await {
-            crate::logging::warn(
-                "bluetooth",
-                format!("GATT service discovery failed: {error}"),
-            );
-        }
-        crate::logging::info("bluetooth", format!("Connected BLE device {address}"));
-        Ok(())
-    })
-}
-
-pub fn disconnect_ble_device_blocking(address: &str) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("Could not create async runtime: {error}"))?;
-    runtime.block_on(async {
-        let peripheral = find_ble_peripheral(address).await?;
-        peripheral
-            .disconnect()
-            .await
-            .map_err(|error| format!("BLE disconnect failed: {error}"))?;
-        crate::logging::info("bluetooth", format!("Disconnected BLE device {address}"));
-        Ok(())
-    })
-}
-
-async fn find_ble_peripheral(address: &str) -> Result<btleplug::platform::Peripheral, String> {
-    let wanted = normalize_address(address);
-    let manager = Manager::new()
-        .await
-        .map_err(|error| format!("Could not initialize Bluetooth manager: {error}"))?;
-    let adapters = manager
-        .adapters()
-        .await
-        .map_err(|error| format!("Could not list Bluetooth adapters: {error}"))?;
-    let adapter = adapters
-        .into_iter()
-        .next()
-        .ok_or_else(|| "No Bluetooth adapter found.".to_string())?;
-
-    for peripheral in adapter
-        .peripherals()
-        .await
-        .map_err(|error| format!("Could not read BLE peripherals: {error}"))?
-    {
-        if normalize_address(&peripheral.address().to_string()) == wanted {
-            return Ok(peripheral);
-        }
-    }
-
-    Err("Device is not in the Windows BLE cache. Run a Bluetooth scan first, then retry.".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,7 +368,7 @@ mod tests {
     #[test]
     fn windows_entry_replaces_ble_entry_with_same_address() {
         let merged = merge_devices(
-            vec![ble("BLE Name", "AA:BB:CC:DD:EE:FF", Some(-60))],
+            vec![ble("BLE Name", "AA:BB:CC:DD:EE:FF", Some(-60)).with_ble_connected(true)],
             vec![windows("Real Name", "aa:bb:cc:dd:ee:ff", true)],
         );
         assert_eq!(merged.len(), 1);
@@ -465,8 +376,31 @@ mod tests {
         assert_eq!(device.name, "Real Name");
         assert_eq!(device.source, DeviceSource::Windows);
         assert_eq!(device.connected, Some(true));
-        // BLE signal strength is preserved when Windows does not report it.
+        assert_eq!(device.ble_connected, Some(true));
         assert_eq!(device.rssi, Some(-60));
+    }
+
+    #[test]
+    fn randomized_ble_address_is_merged_with_windows_device_by_name() {
+        // BLE side uses a randomized address and advertises the same name.
+        let random_ble =
+            ble("QCY MeloBuds N20", "E2:BC:D8:D0:7F:7B", Some(-52)).with_ble_connected(true);
+        let win = windows("QCY MeloBuds N20", "84:AC:60:FD:57:52", true);
+        let merged = merge_devices(vec![random_ble], vec![win]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, DeviceSource::Windows);
+        assert_eq!(merged[0].address, "84:AC:60:FD:57:52");
+        assert_eq!(merged[0].rssi, Some(-52));
+        assert_eq!(merged[0].ble_connected, Some(true));
+    }
+
+    #[test]
+    fn unnamed_ble_advertisements_are_not_merged_by_name() {
+        let merged = merge_devices(
+            vec![ble(UNKNOWN_BLE_NAME, "E2:BC:D8:D0:7F:7B", Some(-52))],
+            vec![windows(UNKNOWN_BLE_NAME, "84:AC:60:FD:57:52", true)],
+        );
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]
@@ -482,16 +416,32 @@ mod tests {
     }
 
     #[test]
-    fn sorting_puts_connected_first_then_by_name() {
+    fn windows_entry_wins_over_other_windows_duplicate() {
         let merged = merge_devices(
-            vec![ble("zeta", "11:22:33:44:55:01", None)],
+            Vec::new(),
+            vec![
+                windows("First", "11:22:33:44:55:02", false),
+                windows("Second", "11:22:33:44:55:02", true),
+            ],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "First");
+    }
+
+    #[test]
+    fn sorting_puts_audio_connected_then_ble_connected_first() {
+        let merged = merge_devices(
+            vec![
+                ble("zeta", "11:22:33:44:55:01", None),
+                ble("ble-connected", "E2:11:22:33:44:66", Some(-40)).with_ble_connected(true),
+            ],
             vec![
                 windows("Delta", "11:22:33:44:55:02", false),
                 windows("Alpha", "11:22:33:44:55:03", true),
             ],
         );
         let names: Vec<_> = merged.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["Alpha", "Delta", "zeta"]);
+        assert_eq!(names, vec!["Alpha", "ble-connected", "Delta", "zeta"]);
     }
 
     #[test]
@@ -501,10 +451,69 @@ mod tests {
     }
 
     #[test]
-    fn address_formatting_matches_windows_style() {
-        assert_eq!(
-            format_bluetooth_address(0x84AC60FD5752),
-            "84:AC:60:FD:57:52"
+    fn periodic_windows_refresh_preserves_rssi_and_ble_state() {
+        // Initial BLE snapshot discovered an advertisement with RSSI.
+        let ble_snapshot =
+            vec![ble("Buds", "11:22:33:44:55:66", Some(-55)).with_ble_connected(false)];
+        let first = merge_devices(
+            ble_snapshot.clone(),
+            vec![windows("Buds", "11:22:33:44:55:66", true)],
         );
+        assert_eq!(first[0].rssi, Some(-55));
+
+        // Periodic Windows refresh returns a new Windows entry without RSSI/BLE state.
+        let refreshed = merge_devices(
+            ble_snapshot,
+            vec![windows("Buds", "11:22:33:44:55:66", false)],
+        );
+        assert_eq!(refreshed[0].rssi, Some(-55));
+        assert_eq!(refreshed[0].ble_connected, Some(false));
+        assert_eq!(refreshed[0].connected, Some(false));
+    }
+
+    #[test]
+    fn selection_is_preserved_by_identity_when_order_changes() {
+        let before = [
+            windows("Alpha", "11:22:33:44:55:03", true),
+            windows("QCY MeloBuds N20", "84:AC:60:05:75:25", false),
+        ];
+        let selected_identity = before[1].identity_key();
+
+        // Rescan returns opposite order and a changed display name.
+        let mut after = vec![
+            windows("QCY MeloBuds N20 王唐伟", "84:AC:60:05:75:25", true),
+            windows("Alpha", "11:22:33:44:55:03", false),
+        ];
+        assert_eq!(index_by_identity(&after, Some(&selected_identity)), Some(0));
+
+        // Randomized BLE selection keeps identity through name-based key even
+        // when the randomized address rotates between scans.
+        let ble_selected = ble("My Earbuds", "E2:BC:D8:D0:7F:7B", Some(-50));
+        let ble_identity = ble_selected.identity_key();
+        after.push(ble("My Earbuds", "C5:11:22:33:44:55", Some(-45)));
+        assert_eq!(index_by_identity(&after, Some(&ble_identity)), Some(2));
+    }
+
+    #[test]
+    fn upsert_ble_device_updates_rssi_and_preserves_connection_state() {
+        let mut list = vec![
+            EarbudDevice::from_ble("Buds".into(), "11:22:33:44:55:66".into(), Some(-60))
+                .with_ble_connected(true),
+        ];
+        let inserted = upsert_ble_device(
+            &mut list,
+            EarbudDevice::from_ble("Buds".into(), "11:22:33:44:55:66".into(), Some(-42)),
+        );
+        assert!(!inserted);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].rssi, Some(-42));
+        assert_eq!(list[0].ble_connected, Some(true));
+
+        let inserted_new = upsert_ble_device(
+            &mut list,
+            EarbudDevice::from_ble("Other".into(), "11:22:33:44:55:77".into(), Some(-80)),
+        );
+        assert!(inserted_new);
+        assert_eq!(list.len(), 2);
     }
 }

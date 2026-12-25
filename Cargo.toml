@@ -11,6 +11,7 @@ btleplug = "0.11.8"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 crossbeam-channel = "0.5"
 anyhow = "1"
+futures-util = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

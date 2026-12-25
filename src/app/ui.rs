@@ -1,28 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 
-use crate::audio::{self, AudioEndpoint, TonePlayer};
+use crate::audio::{self, AudioEndpoint, AudioMonitor, AudioMonitorUpdate, TonePlayer};
 use crate::battery::{BatteryReport, CachedBattery, read_battery};
 use crate::config::AppConfig;
+use crate::devices::ble::{BleCommand, BleService, BleUpdate};
 use crate::devices::bluetooth::{
-    self, ScanOutcome, pair_windows_device, scan_bluetooth_devices_blocking,
-    scan_windows_bluetooth_devices, unpair_windows_device,
+    self, index_by_identity, pair_windows_device, scan_windows_bluetooth_devices,
+    unpair_windows_device, upsert_ble_device,
 };
 use crate::devices::gatt::{GattDeviceInfo, read_gatt_device_info};
-use crate::devices::model::{DeviceSource, EarbudDevice};
+use crate::devices::model::{DeviceSource, EarbudDevice, connection_badge, normalize_address};
+use crate::tasks::{NotifyFn, RefreshSchedule, RequestTracker};
 
 use super::theme::{
     AppTheme, accent_color, install_fallback_fonts, muted_text_color, success_color,
 };
 
 const BATTERY_CACHE_TTL: Duration = Duration::from_secs(60);
-const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_COOLDOWN: Duration = Duration::from_secs(10);
+const WINDOWS_REFRESH_STUCK_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -53,20 +57,31 @@ struct ActionOutcome {
 pub struct EarbudsApp {
     theme: AppTheme,
     page: Page,
+    repaint: NotifyFn,
+    schedule: RefreshSchedule,
 
     devices: Vec<EarbudDevice>,
     selected_device: usize,
 
+    ble_devices: Vec<EarbudDevice>,
+    windows_devices: Vec<EarbudDevice>,
+    ble_service: BleService,
+    ble_available: bool,
+    ble_error: Option<String>,
+    ble_scan_pending: bool,
+    ble_scan_warning: Option<String>,
+    windows_scan_pending: bool,
+    windows_scan_error: Option<String>,
+    windows_refresh_tx: Sender<Vec<EarbudDevice>>,
+    windows_refresh_rx: Receiver<Vec<EarbudDevice>>,
+    windows_refresh_started: Option<Instant>,
+    windows_refresh_count: u32,
+
     scanning: bool,
     scan_count: u32,
     scan_status: String,
-    scan_tx: Sender<Result<ScanOutcome, String>>,
-    scan_rx: Receiver<Result<ScanOutcome, String>>,
-
-    refresh_tx: Sender<Vec<EarbudDevice>>,
-    refresh_rx: Receiver<Vec<EarbudDevice>>,
-    refresh_stop: Arc<AtomicBool>,
-    refresh_thread: Option<JoinHandle<()>>,
+    windows_scan_tx: Sender<Result<Vec<EarbudDevice>, String>>,
+    windows_scan_rx: Receiver<Result<Vec<EarbudDevice>, String>>,
 
     action_tx: Sender<ActionOutcome>,
     action_rx: Receiver<ActionOutcome>,
@@ -74,15 +89,18 @@ pub struct EarbudsApp {
     action_status: String,
 
     battery_cache: HashMap<String, CachedBattery>,
-    battery_loading: Option<String>,
-    battery_tx: Sender<(String, BatteryReport)>,
-    battery_rx: Receiver<(String, BatteryReport)>,
+    battery_requests: RequestTracker,
+    battery_notice: Option<String>,
+    battery_tx: Sender<(String, u64, BatteryReport)>,
+    battery_rx: Receiver<(String, u64, BatteryReport)>,
 
     firmware_cache: HashMap<String, Option<GattDeviceInfo>>,
-    firmware_loading: Option<String>,
-    firmware_tx: Sender<(String, Option<GattDeviceInfo>)>,
-    firmware_rx: Receiver<(String, Option<GattDeviceInfo>)>,
+    firmware_requests: RequestTracker,
+    firmware_notice: Option<String>,
+    firmware_tx: Sender<(String, u64, Option<GattDeviceInfo>)>,
+    firmware_rx: Receiver<(String, u64, Option<GattDeviceInfo>)>,
 
+    audio_monitor: AudioMonitor,
     output_devices: Vec<AudioEndpoint>,
     input_devices: Vec<AudioEndpoint>,
     selected_output_id: Option<String>,
@@ -91,6 +109,7 @@ pub struct EarbudsApp {
     muted: bool,
     microphone_volume: f32,
     microphone_muted: bool,
+    mic_peak: f32,
     audio_status: String,
 
     test_tone_frequency: f32,
@@ -115,6 +134,9 @@ pub struct EarbudsApp {
 impl EarbudsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fallback_fonts(&cc.egui_ctx);
+        if let Err(error) = audio::ensure_com_initialized() {
+            crate::logging::warn("audio", format!("COM initialization failed: {error}"));
+        }
         let config = AppConfig::load();
         let theme = if config.dark_theme {
             AppTheme::Dark
@@ -123,38 +145,61 @@ impl EarbudsApp {
         };
         theme.apply(&cc.egui_ctx);
 
-        let (scan_tx, scan_rx) = crossbeam_channel::unbounded();
-        let (refresh_tx, refresh_rx) = crossbeam_channel::unbounded();
+        let repaint: NotifyFn = {
+            let ctx = cc.egui_ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+
+        let (windows_scan_tx, windows_scan_rx) = crossbeam_channel::unbounded();
+        let (windows_refresh_tx, windows_refresh_rx) = crossbeam_channel::unbounded();
         let (action_tx, action_rx) = crossbeam_channel::unbounded();
         let (battery_tx, battery_rx) = crossbeam_channel::unbounded();
         let (firmware_tx, firmware_rx) = crossbeam_channel::unbounded();
 
+        let ble_service = BleService::start(Arc::clone(&repaint));
+        let audio_monitor = AudioMonitor::start(Arc::clone(&repaint));
+        let now = Instant::now();
+
         let mut app = Self {
             theme,
             page: Page::Dashboard,
+            repaint,
+            schedule: RefreshSchedule::new(now, STATUS_REFRESH_INTERVAL, BATTERY_CACHE_TTL),
             devices: Vec::new(),
             selected_device: 0,
+            ble_devices: Vec::new(),
+            windows_devices: Vec::new(),
+            ble_service,
+            ble_available: true,
+            ble_error: None,
+            ble_scan_pending: false,
+            ble_scan_warning: None,
+            windows_scan_pending: false,
+            windows_scan_error: None,
+            windows_refresh_tx,
+            windows_refresh_rx,
+            windows_refresh_started: None,
+            windows_refresh_count: 0,
             scanning: false,
             scan_count: 0,
             scan_status: "No scan performed yet.".into(),
-            scan_tx,
-            scan_rx,
-            refresh_tx,
-            refresh_rx,
-            refresh_stop: Arc::new(AtomicBool::new(false)),
-            refresh_thread: None,
+            windows_scan_tx,
+            windows_scan_rx,
             action_tx,
             action_rx,
             action_busy: false,
             action_status: String::new(),
             battery_cache: HashMap::new(),
-            battery_loading: None,
+            battery_requests: RequestTracker::default(),
+            battery_notice: None,
             battery_tx,
             battery_rx,
             firmware_cache: HashMap::new(),
-            firmware_loading: None,
+            firmware_requests: RequestTracker::default(),
+            firmware_notice: None,
             firmware_tx,
             firmware_rx,
+            audio_monitor,
             output_devices: Vec::new(),
             input_devices: Vec::new(),
             selected_output_id: config.render_device_id.clone(),
@@ -163,6 +208,7 @@ impl EarbudsApp {
             muted: config.muted,
             microphone_volume: config.microphone_percent,
             microphone_muted: config.microphone_muted,
+            mic_peak: 0.0,
             audio_status: String::new(),
             test_tone_frequency: config.test_tone_frequency,
             tone_player: None,
@@ -182,7 +228,7 @@ impl EarbudsApp {
         };
 
         app.reload_audio_endpoints();
-        app.spawn_refresh_thread();
+        app.request_windows_refresh();
         crate::logging::info(
             "app",
             format!(
@@ -227,124 +273,197 @@ impl EarbudsApp {
         self.selected().map(|device| device.address.clone())
     }
 
+    /// Re-merges BLE + Windows sources and keeps the selected device by its
+    /// stable identity instead of by list index.
+    fn rebuild_devices(&mut self) {
+        let identity = self.selected().map(|device| device.identity_key());
+        self.devices =
+            bluetooth::merge_devices(self.ble_devices.clone(), self.windows_devices.clone());
+        if let Some(index) = index_by_identity(&self.devices, identity.as_deref()) {
+            self.selected_device = index;
+        } else if self.devices.is_empty() {
+            self.selected_device = 0;
+        } else {
+            self.selected_device = self.selected_device.min(self.devices.len() - 1);
+        }
+    }
+
     fn start_scan(&mut self) {
         if self.scanning {
             return;
         }
         self.scanning = true;
         self.scan_count += 1;
+        self.ble_scan_warning = None;
+        self.windows_scan_error = None;
+        self.ble_error = None;
         self.scan_status =
             "Scanning for nearby BLE advertisements and devices paired with Windows (8 seconds)..."
                 .into();
         crate::logging::info("bluetooth", format!("Scan request #{}", self.scan_count));
-        let tx = self.scan_tx.clone();
+
+        self.ble_scan_pending = if self.ble_available && self.ble_service.send(BleCommand::Scan) {
+            true
+        } else {
+            if self.ble_available {
+                self.ble_scan_warning = Some("BLE service is not running.".into());
+            }
+            false
+        };
+
+        self.windows_scan_pending = true;
+        let tx = self.windows_scan_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
-            let result = scan_bluetooth_devices_blocking().map_err(|error| format!("{error:#}"));
+            let result = scan_windows_bluetooth_devices().map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
+            repaint();
         });
+
+        self.check_scan_complete();
     }
 
+    /// Receives the Windows enumeration half of a manual scan.
     fn receive_scan_result(&mut self) {
-        if let Ok(result) = self.scan_rx.try_recv() {
-            self.scanning = false;
+        while let Ok(result) = self.windows_scan_rx.try_recv() {
+            self.windows_scan_pending = false;
             match result {
-                Ok(outcome) => {
-                    let count = outcome.devices.len();
-                    self.devices = outcome.devices;
-                    self.selected_device = 0;
-                    self.battery_cache.clear();
-                    self.firmware_cache.clear();
-                    let mut status = if count == 0 {
-                        "Scan completed. No Bluetooth devices were found. Pair your earbuds in Windows or put them in pairing mode, then scan again.".to_string()
-                    } else {
-                        format!("Scan completed. Found {count} Bluetooth device(s).")
-                    };
-                    if !outcome.warnings.is_empty() {
-                        status.push_str(" Warnings: ");
-                        status.push_str(&outcome.warnings.join(" | "));
-                    }
-                    self.scan_status = status;
-                    crate::logging::info(
-                        "bluetooth",
-                        format!(
-                            "Scan complete: {count} device(s), {} warning(s)",
-                            outcome.warnings.len()
-                        ),
-                    );
+                Ok(devices) => {
+                    self.windows_devices = devices;
                 }
                 Err(error) => {
-                    self.scan_status = format!("Bluetooth scan failed: {error}");
-                    crate::logging::error("bluetooth", format!("Scan failed: {error}"));
+                    crate::logging::warn("bluetooth", format!("Windows scan failed: {error}"));
+                    self.windows_scan_error =
+                        Some(format!("Windows Bluetooth scan failed: {error}"));
                 }
             }
+            self.check_scan_complete();
         }
     }
 
-    fn spawn_refresh_thread(&mut self) {
-        let tx = self.refresh_tx.clone();
-        let stop = Arc::clone(&self.refresh_stop);
-        let handle = thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                // Sleep in short slices so shutdown stays responsive.
-                let mut waited = Duration::ZERO;
-                while waited < AUTO_REFRESH_INTERVAL {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                    waited += Duration::from_millis(100);
-                }
+    fn check_scan_complete(&mut self) {
+        if !self.scanning || self.ble_scan_pending || self.windows_scan_pending {
+            return;
+        }
+        self.scanning = false;
+        self.rebuild_devices();
 
-                match scan_windows_bluetooth_devices() {
-                    Ok(devices) => {
-                        if tx.send(devices).is_err() {
-                            return;
+        // A fresh scan invalidates cached device data and any in-flight reads
+        // from the previous list.
+        self.battery_cache.clear();
+        self.firmware_cache.clear();
+        self.battery_requests.cancel_all();
+        self.firmware_requests.cancel_all();
+        self.battery_notice = None;
+        self.firmware_notice = None;
+
+        let count = self.devices.len();
+        let mut warnings = Vec::new();
+        if let Some(warning) = self.ble_scan_warning.take() {
+            warnings.push(warning);
+        }
+        if let Some(error) = self.windows_scan_error.take() {
+            warnings.push(error);
+        }
+
+        let mut status = if count == 0 {
+            "Scan completed. No Bluetooth devices were found. Pair your earbuds in Windows or put them in pairing mode, then scan again.".to_string()
+        } else {
+            format!("Scan completed. Found {count} Bluetooth device(s).")
+        };
+        if !warnings.is_empty() {
+            status.push_str(" Warnings: ");
+            status.push_str(&warnings.join(" | "));
+        }
+        self.scan_status = status;
+        crate::logging::info(
+            "bluetooth",
+            format!(
+                "Scan complete: {count} device(s), {} warning(s)",
+                warnings.len()
+            ),
+        );
+    }
+
+    fn receive_ble_updates(&mut self) {
+        while let Some(update) = self.ble_service.try_recv() {
+            match update {
+                BleUpdate::Device(device) => {
+                    upsert_ble_device(&mut self.ble_devices, device);
+                    self.rebuild_devices();
+                }
+                BleUpdate::ConnectionChanged { address, connected } => {
+                    if let Some(device) = self
+                        .ble_devices
+                        .iter_mut()
+                        .find(|device| normalize_address(&device.address) == address)
+                    {
+                        device.ble_connected = Some(connected);
+                    }
+                    self.rebuild_devices();
+                }
+                BleUpdate::ScanFinished { warning } => {
+                    if let Some(warning) = warning {
+                        self.ble_scan_warning = Some(warning);
+                    }
+                    self.ble_scan_pending = false;
+                    self.check_scan_complete();
+                }
+                BleUpdate::ActionFinished { label, result } => {
+                    self.action_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.action_status = format!("{label} succeeded.");
+                            crate::logging::info("device", format!("{label} succeeded"));
+                        }
+                        Err(error) => {
+                            self.action_status = format!("{label} failed: {error}");
+                            crate::logging::error("device", format!("{label} failed: {error}"));
                         }
                     }
-                    Err(error) => {
-                        crate::logging::warn(
-                            "bluetooth",
-                            format!("Automatic status refresh failed: {error:#}"),
-                        );
+                }
+                BleUpdate::Fatal(error) => {
+                    crate::logging::warn("bluetooth", &error);
+                    self.ble_available = false;
+                    self.ble_error = Some(error.clone());
+                    if self.action_busy {
+                        self.action_busy = false;
+                        self.action_status = format!("BLE service stopped: {error}");
+                    }
+                    if self.ble_scan_pending {
+                        self.ble_scan_pending = false;
+                        self.ble_scan_warning = Some(error);
+                        self.check_scan_complete();
                     }
                 }
             }
-        });
-        self.refresh_thread = Some(handle);
+        }
     }
 
     fn request_windows_refresh(&mut self) {
-        let tx = self.refresh_tx.clone();
-        thread::spawn(move || {
-            if let Ok(devices) = scan_windows_bluetooth_devices() {
-                let _ = tx.send(devices);
+        let now = Instant::now();
+        if let Some(started) = self.windows_refresh_started
+            && now.saturating_duration_since(started) < WINDOWS_REFRESH_STUCK_AFTER
+        {
+            return;
+        }
+        self.windows_refresh_started = Some(now);
+        let tx = self.windows_refresh_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        thread::spawn(move || match scan_windows_bluetooth_devices() {
+            Ok(devices) => {
+                if tx.send(devices).is_ok() {
+                    repaint();
+                }
+            }
+            Err(error) => {
+                crate::logging::warn(
+                    "bluetooth",
+                    format!("Automatic status refresh failed: {error:#}"),
+                );
+                repaint();
             }
         });
-    }
-
-    fn apply_windows_refresh(&mut self, windows_devices: Vec<EarbudDevice>) {
-        let selected_address = self.selected_address();
-        let ble_devices: Vec<EarbudDevice> = self
-            .devices
-            .iter()
-            .filter(|device| device.source == DeviceSource::Ble)
-            .cloned()
-            .collect();
-        self.devices = bluetooth::merge_devices(ble_devices, windows_devices);
-
-        if let Some(address) = selected_address
-            && let Some(index) = self
-                .devices
-                .iter()
-                .position(|device| device.address.eq_ignore_ascii_case(&address))
-        {
-            self.selected_device = index;
-        }
-        if self.devices.is_empty() {
-            self.selected_device = 0;
-        } else {
-            self.selected_device = self.selected_device.min(self.devices.len() - 1);
-        }
     }
 
     fn start_action(
@@ -359,9 +478,11 @@ impl EarbudsApp {
         self.action_status = format!("{label}...");
         let tx = self.action_tx.clone();
         let label = label.to_string();
+        let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
             let result = job();
             let _ = tx.send(ActionOutcome { label, result });
+            repaint();
         });
     }
 
@@ -386,60 +507,178 @@ impl EarbudsApp {
         }
     }
 
-    fn request_battery(&mut self, address: &str, force: bool) {
-        if address.is_empty() || self.battery_loading.as_deref() == Some(address) {
+    fn queue_ble_action(&mut self, label: &str, command: BleCommand) {
+        if self.action_busy {
             return;
         }
-        let cached = self.battery_cache.get(address).copied();
-        if !force {
-            match cached {
-                Some(cached) if !cached.is_stale(BATTERY_CACHE_TTL) => return,
-                None => {}
-                Some(_) => {}
-            }
+        if !self.ble_available || !self.ble_service.send(command) {
+            self.action_status = format!("{label} failed: BLE service is not available.");
+            return;
+        }
+        self.action_busy = true;
+        self.action_status = format!("{label}...");
+    }
+
+    fn request_battery(&mut self, address: &str, force: bool) {
+        if address.is_empty() {
+            return;
+        }
+        if !force
+            && let Some(cached) = self.battery_cache.get(address)
+            && !cached.is_stale(BATTERY_CACHE_TTL)
+        {
+            return;
         }
 
-        self.battery_loading = Some(address.to_string());
+        let now = Instant::now();
+        let Some(generation) = self
+            .battery_requests
+            .begin(address, now, REQUEST_COOLDOWN, force)
+        else {
+            return;
+        };
+        self.battery_notice = None;
+
         let address = address.to_string();
         let tx = self.battery_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
             let report = read_battery(&address);
-            let _ = tx.send((address, report));
+            let _ = tx.send((address, generation, report));
+            repaint();
         });
     }
 
+    fn refresh_battery(&mut self, address: &str) {
+        self.battery_cache.remove(address);
+        self.battery_requests.cancel(address);
+        self.battery_requests.clear_cooldown(address);
+        self.battery_notice = None;
+        self.request_battery(address, true);
+    }
+
     fn receive_battery_result(&mut self) {
-        while let Ok((address, report)) = self.battery_rx.try_recv() {
-            if self.battery_loading.as_deref() == Some(address.as_str()) {
-                self.battery_loading = None;
+        while let Ok((address, generation, report)) = self.battery_rx.try_recv() {
+            if self.battery_requests.accept(&address, generation) {
+                self.battery_cache
+                    .insert(address, CachedBattery::new(report, Instant::now()));
             }
-            self.battery_cache
-                .insert(address, CachedBattery::new(report, Instant::now()));
         }
     }
 
     fn request_firmware(&mut self, address: &str, force: bool) {
-        if address.is_empty() || self.firmware_loading.as_deref() == Some(address) {
+        if address.is_empty() {
             return;
         }
         if !force && self.firmware_cache.contains_key(address) {
             return;
         }
-        self.firmware_loading = Some(address.to_string());
+        let now = Instant::now();
+        let Some(generation) = self
+            .firmware_requests
+            .begin(address, now, REQUEST_COOLDOWN, force)
+        else {
+            return;
+        };
+        self.firmware_notice = None;
+
         let address = address.to_string();
         let tx = self.firmware_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
             let info = read_gatt_device_info(&address);
-            let _ = tx.send((address, info));
+            let _ = tx.send((address, generation, info));
+            repaint();
         });
     }
 
+    fn refresh_firmware(&mut self, address: &str) {
+        self.firmware_cache.remove(address);
+        self.firmware_requests.cancel(address);
+        self.firmware_requests.clear_cooldown(address);
+        self.firmware_notice = None;
+        self.request_firmware(address, true);
+    }
+
     fn receive_firmware_result(&mut self) {
-        while let Ok((address, info)) = self.firmware_rx.try_recv() {
-            if self.firmware_loading.as_deref() == Some(address.as_str()) {
-                self.firmware_loading = None;
+        while let Ok((address, generation, info)) = self.firmware_rx.try_recv() {
+            if self.firmware_requests.accept(&address, generation) {
+                self.firmware_cache.insert(address, info);
             }
-            self.firmware_cache.insert(address, info);
+        }
+    }
+
+    fn expire_requests(&mut self, now: Instant) {
+        for address in self.battery_requests.expire(now, REQUEST_TIMEOUT) {
+            crate::logging::warn(
+                "battery",
+                format!("Battery request timed out for {address}"),
+            );
+            if self.selected_address().as_deref() == Some(address.as_str()) {
+                self.battery_notice =
+                    Some("Battery read timed out. Click Refresh to retry.".into());
+            }
+        }
+        for address in self.firmware_requests.expire(now, REQUEST_TIMEOUT) {
+            crate::logging::warn(
+                "firmware",
+                format!("Firmware request timed out for {address}"),
+            );
+            if self.selected_address().as_deref() == Some(address.as_str()) {
+                self.firmware_notice = Some(
+                    "Firmware information request timed out. Click Refresh Information to retry."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn receive_audio_monitor(&mut self) {
+        while let Some(update) = self.audio_monitor.try_recv() {
+            match update {
+                AudioMonitorUpdate::Endpoints { outputs, inputs } => {
+                    self.apply_endpoint_lists(outputs, inputs);
+                }
+                AudioMonitorUpdate::MicPeak(peak) => {
+                    self.mic_peak = peak;
+                }
+            }
+        }
+    }
+
+    fn apply_endpoint_lists(&mut self, outputs: Vec<AudioEndpoint>, inputs: Vec<AudioEndpoint>) {
+        if outputs != self.output_devices {
+            self.output_devices = outputs;
+            let still_valid = self
+                .selected_output_id
+                .as_ref()
+                .is_some_and(|id| self.output_devices.iter().any(|device| &device.id == id));
+            if !still_valid {
+                let next = self
+                    .output_devices
+                    .iter()
+                    .find(|device| device.is_default)
+                    .or_else(|| self.output_devices.first())
+                    .map(|device| device.id.clone());
+                self.select_output_device(next, true);
+            }
+        }
+
+        if inputs != self.input_devices {
+            self.input_devices = inputs;
+            let still_valid = self
+                .selected_input_id
+                .as_ref()
+                .is_some_and(|id| self.input_devices.iter().any(|device| &device.id == id));
+            if !still_valid {
+                let next = self
+                    .input_devices
+                    .iter()
+                    .find(|device| device.is_default)
+                    .or_else(|| self.input_devices.first())
+                    .map(|device| device.id.clone());
+                self.select_input_device(next, true);
+            }
         }
     }
 
@@ -872,10 +1111,19 @@ impl EarbudsApp {
 
     fn topbar(&mut self, ctx: &egui::Context) {
         let dark = ctx.style().visuals.dark_mode;
-        let (connection_text, connection_color) = match self.selected().map(|d| d.connected) {
-            Some(Some(true)) => ("● Connected", success_color(dark)),
-            Some(Some(false)) => ("○ Not connected", muted_text_color(dark)),
-            _ => ("● Connection status unknown", muted_text_color(dark)),
+        let (connection_text, connection_color) = match self.selected() {
+            Some(device) => {
+                let badge = connection_badge(device);
+                (
+                    badge.text(),
+                    if badge.is_connected() {
+                        success_color(dark)
+                    } else {
+                        muted_text_color(dark)
+                    },
+                )
+            }
+            None => ("● Connection status unknown", muted_text_color(dark)),
         };
 
         egui::TopBottomPanel::top("topbar")
@@ -1005,11 +1253,13 @@ impl EarbudsApp {
         ui.add_space(16.0);
 
         let scan_count = self.scan_count;
+        let refresh_count = self.windows_refresh_count;
         let scan_status = self.scan_status.clone();
         let action_status = self.action_status.clone();
         Self::card(ui, "Recent Activity", |ui| {
             ui.label("Application started.");
             ui.label(format!("Scan requests: {scan_count}"));
+            ui.label(format!("Automatic status refreshes: {refresh_count}"));
             ui.label(scan_status);
             if !action_status.is_empty() {
                 ui.label(action_status);
@@ -1040,11 +1290,10 @@ impl EarbudsApp {
             .selected()
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "No device".into());
-        let selected_connection = match self.selected().and_then(|d| d.connected) {
-            Some(true) => "Connected in Windows Bluetooth",
-            Some(false) => "Not connected",
-            None => "Connection state is not determined by BLE advertisement.",
-        };
+        let selected_connection = self
+            .selected()
+            .map(|device| connection_badge(device).text())
+            .unwrap_or("Connection status unknown");
         Self::card(ui, "Selected Device", |ui| {
             ui.heading(&selected_name);
             ui.label(selected_connection);
@@ -1080,6 +1329,9 @@ impl EarbudsApp {
                 };
                 ui.label(format!("Paired: {paired}"));
                 ui.label(format!("Signal strength: {}", d.rssi_label()));
+                if let Some(secondary) = d.secondary_ble_badge() {
+                    ui.label(secondary);
+                }
 
                 ui.add_space(8.0);
 
@@ -1217,6 +1469,16 @@ impl EarbudsApp {
             });
         }
 
+        if let Some(error) = &self.ble_error {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{error} — Classic Bluetooth audio devices still refresh from Windows; BLE scan and GATT actions are unavailable."
+                ))
+                .size(12.5)
+                .color(Self::muted(ui)),
+            );
+        }
+
         let mut selected = self.selected_device;
         let mut pending_action: Option<DeviceAction> = None;
 
@@ -1228,11 +1490,16 @@ impl EarbudsApp {
         }
 
         for (index, device) in self.devices.iter().enumerate() {
-            let (status_text, status_color) = match device.connected {
-                Some(true) => ("● Connected", Self::success(ui)),
-                Some(false) => ("○ Not connected", Self::muted(ui)),
-                None => ("BLE advertisement detected", Self::muted(ui)),
-            };
+            let badge = connection_badge(device);
+            let (status_text, status_color) = (
+                badge.text(),
+                if badge.is_connected() {
+                    Self::success(ui)
+                } else {
+                    Self::muted(ui)
+                },
+            );
+            let secondary_ble_badge = device.secondary_ble_badge();
             let paired_text = match device.paired {
                 Some(true) => "Paired",
                 Some(false) => "Not paired",
@@ -1277,6 +1544,13 @@ impl EarbudsApp {
                                 ))
                                 .color(Self::muted(ui)),
                             );
+                            if let Some(secondary) = secondary_ble_badge {
+                                ui.label(
+                                    egui::RichText::new(secondary)
+                                        .size(12.0)
+                                        .color(Self::muted(ui)),
+                                );
+                            }
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1337,9 +1611,12 @@ impl EarbudsApp {
                                     );
                                 }
                                 DeviceSource::Ble => {
-                                    if device.connected == Some(true) {
+                                    if device.ble_connected == Some(true) {
                                         if ui
-                                            .add_enabled(!action_busy, egui::Button::new("Disconnect"))
+                                            .add_enabled(
+                                                !action_busy,
+                                                egui::Button::new("Disconnect (BLE)"),
+                                            )
                                             .clicked()
                                         {
                                             pending_action = Some(DeviceAction::DisconnectBle(
@@ -1347,7 +1624,10 @@ impl EarbudsApp {
                                             ));
                                         }
                                     } else if ui
-                                        .add_enabled(!action_busy, egui::Button::new("Connect"))
+                                        .add_enabled(
+                                            !action_busy,
+                                            egui::Button::new("Connect (BLE)"),
+                                        )
                                         .clicked()
                                     {
                                         pending_action = Some(DeviceAction::ConnectBle(
@@ -1357,7 +1637,7 @@ impl EarbudsApp {
 
                                     ui.label(
                                         egui::RichText::new(
-                                            "BLE connection is controlled through Windows GATT.",
+                                            "BLE GATT state is tracked via btleplug events and is separate from Classic Bluetooth audio connections.",
                                         )
                                         .color(Self::muted(ui)),
                                     );
@@ -1381,14 +1661,10 @@ impl EarbudsApp {
                     self.start_action("Unpair device", move || unpair_windows_device(&id));
                 }
                 DeviceAction::ConnectBle(address) => {
-                    self.start_action("Connect BLE device", move || {
-                        bluetooth::connect_ble_device_blocking(&address)
-                    });
+                    self.queue_ble_action("Connect BLE device", BleCommand::Connect(address));
                 }
                 DeviceAction::DisconnectBle(address) => {
-                    self.start_action("Disconnect BLE device", move || {
-                        bluetooth::disconnect_ble_device_blocking(&address)
-                    });
+                    self.queue_ble_action("Disconnect BLE device", BleCommand::Disconnect(address));
                 }
                 DeviceAction::OpenBluetoothSettings => Self::open_bluetooth_settings(),
             }
@@ -1601,10 +1877,21 @@ impl EarbudsApp {
                     egui::RichText::new("No active Windows recording device was found.")
                         .color(Self::muted(ui)),
                 );
+            } else {
+                ui.add_space(8.0);
+                let peak = self.mic_peak.clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.label("Live peak level");
+                    ui.add(
+                        egui::ProgressBar::new(peak)
+                            .desired_width(180.0)
+                            .text(format!("{:.0}%", peak * 100.0)),
+                    );
+                });
             }
 
             ui.label(
-                egui::RichText::new("Input level controls the Windows capture endpoint volume; live input metering is not implemented.")
+                egui::RichText::new("Input level controls the Windows capture endpoint volume; live peak is read from the Windows Core Audio meter (IAudioMeterInformation) while this page is open.")
                     .small()
                     .color(Self::muted(ui)),
             );
@@ -1739,8 +2026,9 @@ impl EarbudsApp {
         let mut refresh_address: Option<String> = None;
 
         if let Some((name, address, connected)) = selected {
-            let loading = self.battery_loading.as_deref() == Some(address.as_str());
+            let loading = self.battery_requests.is_in_flight(&address);
             let cached = self.battery_cache.get(&address).copied();
+            let notice = self.battery_notice.clone();
 
             Self::card(ui, "Battery Information", |ui| {
                 ui.heading(&name);
@@ -1811,6 +2099,11 @@ impl EarbudsApp {
                     }
                 }
 
+                if let Some(notice) = &notice {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(notice).color(Self::warning(ui)));
+                }
+
                 ui.add_space(8.0);
 
                 if ui.button("↻ Refresh").clicked() {
@@ -1822,8 +2115,7 @@ impl EarbudsApp {
         }
 
         if let Some(address) = refresh_address {
-            self.battery_cache.remove(&address);
-            self.request_battery(&address, true);
+            self.refresh_battery(&address);
         }
 
         ui.add_space(8.0);
@@ -1910,8 +2202,9 @@ impl EarbudsApp {
         let mut refresh_address: Option<String> = None;
 
         if let Some((name, address)) = selected {
-            let loading = self.firmware_loading.as_deref() == Some(address.as_str());
+            let loading = self.firmware_requests.is_in_flight(&address);
             let cached = self.firmware_cache.get(&address).cloned();
+            let notice = self.firmware_notice.clone();
 
             Self::card(ui, "Firmware Information", |ui| {
                 ui.heading(&name);
@@ -1958,6 +2251,11 @@ impl EarbudsApp {
                     }
                 }
 
+                if let Some(notice) = &notice {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(notice).color(Self::warning(ui)));
+                }
+
                 ui.add_space(8.0);
 
                 if ui.button("↻ Refresh Information").clicked() {
@@ -1979,8 +2277,7 @@ impl EarbudsApp {
         }
 
         if let Some(address) = refresh_address {
-            self.firmware_cache.remove(&address);
-            self.request_firmware(&address, true);
+            self.refresh_firmware(&address);
         }
     }
 
@@ -2113,12 +2410,36 @@ impl EarbudsApp {
 
 impl eframe::App for EarbudsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
         self.receive_scan_result();
+        self.receive_ble_updates();
         self.receive_action_result();
         self.receive_battery_result();
         self.receive_firmware_result();
-        while let Ok(windows_devices) = self.refresh_rx.try_recv() {
-            self.apply_windows_refresh(windows_devices);
+        self.receive_audio_monitor();
+
+        while let Ok(windows_devices) = self.windows_refresh_rx.try_recv() {
+            self.windows_refresh_started = None;
+            self.windows_refresh_count = self.windows_refresh_count.saturating_add(1);
+            self.windows_devices = windows_devices;
+            self.rebuild_devices();
+        }
+
+        self.expire_requests(now);
+
+        // Scheduled wake-ups keep connection state (5 s) and battery (60 s)
+        // refreshing even while the user is completely idle.
+        let due = self.schedule.take_due(now);
+        if due.status {
+            self.request_windows_refresh();
+        }
+        if due.battery
+            && let Some(address) = self.selected_address()
+            && !address.is_empty()
+        {
+            self.battery_cache.remove(&address);
+            self.battery_requests.clear_cooldown(&address);
+            self.request_battery(&address, false);
         }
 
         // Automatic battery (and firmware when its page is open) refresh for the
@@ -2126,16 +2447,18 @@ impl eframe::App for EarbudsApp {
         if let Some(address) = self.selected_address()
             && !address.is_empty()
         {
-            let battery_stale = self
-                .battery_cache
-                .get(&address)
-                .is_none_or(|cached| cached.is_stale(BATTERY_CACHE_TTL));
-            if battery_stale {
-                self.request_battery(&address, false);
-            }
+            self.request_battery(&address, false);
             if self.page == Page::Firmware && !self.firmware_cache.contains_key(&address) {
                 self.request_firmware(&address, false);
             }
+        }
+
+        // Live microphone metering only while the Audio page is visible.
+        let meter_active = self.page == Page::Audio && self.selected_input_id.is_some();
+        self.audio_monitor
+            .set_metering(meter_active, self.selected_input_id.clone());
+        if !meter_active {
+            self.mic_peak = 0.0;
         }
 
         // Test-tone lifecycle: report failures and clear the player when done.
@@ -2159,12 +2482,15 @@ impl eframe::App for EarbudsApp {
 
         if self.scanning
             || self.action_busy
-            || self.battery_loading.is_some()
-            || self.firmware_loading.is_some()
+            || self.battery_requests.in_flight_count() > 0
+            || self.firmware_requests.in_flight_count() > 0
             || self.tone_player.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+
+        // Wake up at the next scheduled refresh even when nothing else repaints.
+        ctx.request_repaint_after(self.schedule.next_due_in(Instant::now()));
 
         self.sidebar(ctx);
         self.topbar(ctx);
@@ -2175,11 +2501,9 @@ impl eframe::App for EarbudsApp {
 impl Drop for EarbudsApp {
     fn drop(&mut self) {
         self.tone_player = None;
-        self.refresh_stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.refresh_thread.take() {
-            let _ = handle.join();
-        }
         self.persist();
         crate::logging::info("app", "Shutdown complete");
+        // `ble_service` and `audio_monitor` are dropped immediately after this
+        // method; their Drop implementations signal shutdown and join threads.
     }
 }

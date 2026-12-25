@@ -1,18 +1,25 @@
 //! Windows Core Audio / WASAPI integration.
 //!
-//! * Endpoint enumeration, volume and mute via `IMMDeviceEnumerator` +
-//!   `IAudioEndpointVolume` (Core Audio, Windows Vista+).
-//! * Test-tone playback rendered in shared mode directly to the selected output
-//!   endpoint via `IAudioClient` + `IAudioRenderClient` (WASAPI).
+//! * Endpoint enumeration, volume, mute and peak metering via Core Audio
+//!   (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IAudioMeterInformation`).
+//! * COM is initialized once per thread and kept initialized for the lifetime of
+//!   that thread's endpoint operations.
+//! * Test-tone playback is rendered in shared mode directly to the selected
+//!   output endpoint via `IAudioClient` + `IAudioRenderClient` (WASAPI), and
+//!   normal completion drains queued audio before stopping.
+//! * A background monitor detects endpoint list/default changes and samples the
+//!   microphone peak meter while the Audio page is visible.
 
+use std::cell::Cell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::Receiver;
 use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, EDataFlow, IAudioClient, IAudioRenderClient,
     IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -23,12 +30,13 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+    CoInitializeEx, CoTaskMemFree, STGM_READ,
 };
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use super::AudioEndpoint;
-use super::tone::ToneSpec;
+use super::tone::{ToneSpec, should_continue_drain};
+use crate::tasks::NotifyFn;
 
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -39,36 +47,36 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct ComGuard {
-    should_uninitialize: bool,
+thread_local! {
+    /// `Some(true)` = initialized and owned by this thread; `Some(false)` =
+    /// already initialized with a different apartment model (RPC_E_CHANGED_MODE).
+    static COM_INITIALIZED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-impl ComGuard {
-    fn init(mode: COINIT) -> Result<Self, String> {
+fn ensure_com_initialized_with(mode: COINIT) -> Result<(), String> {
+    COM_INITIALIZED.with(|state| {
+        if state.get().is_some() {
+            return Ok(());
+        }
         let hr = unsafe { CoInitializeEx(None, mode) };
         if hr.is_ok() {
-            Ok(Self {
-                should_uninitialize: true,
-            })
+            state.set(Some(true));
+            Ok(())
         } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already initialized with a different apartment model; COM
-            // calls are still allowed and must not be uninitialized here.
-            Ok(Self {
-                should_uninitialize: false,
-            })
+            state.set(Some(false));
+            Ok(())
         } else {
             Err(format!("COM initialization failed (0x{:08X})", hr.0 as u32))
         }
-    }
+    })
 }
 
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninitialize {
-            unsafe { CoUninitialize() };
-        }
-    }
+/// Ensures COM is initialized on the calling (UI) thread and keeps it
+/// initialized for the lifetime of the thread's endpoint operations.
+pub fn ensure_com_initialized() -> Result<(), String> {
+    ensure_com_initialized_with(COINIT_APARTMENTTHREADED)
 }
 
 fn enumerator() -> Result<IMMDeviceEnumerator, String> {
@@ -107,7 +115,7 @@ fn friendly_name(device: &IMMDevice) -> String {
 }
 
 fn device_by_id(device_id: &str) -> Result<IMMDevice, String> {
-    let _com = ComGuard::init(COINIT_APARTMENTTHREADED)?;
+    ensure_com_initialized()?;
     let enumerator = enumerator()?;
     let id = HSTRING::from(device_id);
     unsafe { enumerator.GetDevice(&id) }
@@ -115,13 +123,14 @@ fn device_by_id(device_id: &str) -> Result<IMMDevice, String> {
 }
 
 fn endpoint_volume(device_id: &str) -> Result<IAudioEndpointVolume, String> {
+    ensure_com_initialized()?;
     let device = device_by_id(device_id)?;
     unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         .map_err(|error| format!("Could not access the endpoint volume: {error}"))
 }
 
 fn list_endpoints(flow: EDataFlow) -> Result<Vec<AudioEndpoint>, String> {
-    let _com = ComGuard::init(COINIT_APARTMENTTHREADED)?;
+    ensure_com_initialized()?;
     let enumerator = enumerator()?;
     let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
         .map_err(|error| format!("Could not enumerate audio endpoints: {error}"))?;
@@ -189,6 +198,134 @@ pub fn set_device_mute(device_id: &str, muted: bool) -> Result<(), String> {
     let volume = endpoint_volume(device_id)?;
     unsafe { volume.SetMute(muted, ptr::null()) }
         .map_err(|error| format!("Could not set mute state: {error}"))
+}
+
+/// Reads the current peak value (0.0..=1.0) of an endpoint's audio meter.
+/// Used for live microphone level metering (`IAudioMeterInformation`).
+pub fn get_microphone_peak(device_id: &str) -> Result<f32, String> {
+    ensure_com_initialized()?;
+    let device = device_by_id(device_id)?;
+    let meter: IAudioMeterInformation = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|error| format!("Could not access the audio meter: {error}"))?;
+    unsafe { meter.GetPeakValue() }
+        .map(|peak| peak.clamp(0.0, 1.0))
+        .map_err(|error| format!("Could not read input peak level: {error}"))
+}
+
+#[derive(Debug)]
+pub enum AudioMonitorUpdate {
+    /// Output/input endpoint lists changed (device added/removed/default changed).
+    Endpoints {
+        outputs: Vec<AudioEndpoint>,
+        inputs: Vec<AudioEndpoint>,
+    },
+    /// Live microphone peak level (0.0..=1.0).
+    MicPeak(f32),
+}
+
+/// Background Core Audio monitor: detects endpoint changes and samples the
+/// selected microphone's peak meter while metering is enabled.
+pub struct AudioMonitor {
+    update_rx: Receiver<AudioMonitorUpdate>,
+    stop: Arc<AtomicBool>,
+    metering: Arc<AtomicBool>,
+    meter_device: Arc<Mutex<Option<String>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioMonitor {
+    pub fn start(repaint: NotifyFn) -> Self {
+        let (update_tx, update_rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let metering = Arc::new(AtomicBool::new(false));
+        let meter_device: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let stop_thread = Arc::clone(&stop);
+        let metering_thread = Arc::clone(&metering);
+        let meter_device_thread = Arc::clone(&meter_device);
+
+        let thread = thread::Builder::new()
+            .name("audio-monitor".into())
+            .spawn(move || {
+                if ensure_com_initialized_with(COINIT_MULTITHREADED).is_err() {
+                    return;
+                }
+
+                let mut last_outputs: Option<Vec<AudioEndpoint>> = None;
+                let mut last_inputs: Option<Vec<AudioEndpoint>> = None;
+
+                while !stop_thread.load(Ordering::SeqCst) {
+                    if let (Ok(outputs), Ok(inputs)) = (list_output_devices(), list_input_devices())
+                    {
+                        let changed = last_outputs.as_ref() != Some(&outputs)
+                            || last_inputs.as_ref() != Some(&inputs);
+                        if changed {
+                            last_outputs = Some(outputs.clone());
+                            last_inputs = Some(inputs.clone());
+                            if update_tx
+                                .send(AudioMonitorUpdate::Endpoints { outputs, inputs })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            repaint();
+                        }
+                    }
+
+                    // 3 seconds of 100 ms metering ticks per endpoint poll.
+                    for _ in 0..30 {
+                        if stop_thread.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if metering_thread.load(Ordering::SeqCst) {
+                            let device = meter_device_thread
+                                .lock()
+                                .ok()
+                                .and_then(|guard| guard.clone());
+                            if let Some(id) = device
+                                && let Ok(peak) = get_microphone_peak(&id)
+                            {
+                                if update_tx.send(AudioMonitorUpdate::MicPeak(peak)).is_err() {
+                                    return;
+                                }
+                                repaint();
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            update_rx,
+            stop,
+            metering,
+            meter_device,
+            thread,
+        }
+    }
+
+    /// Enables/disables microphone peak sampling and selects the capture endpoint.
+    pub fn set_metering(&self, active: bool, device_id: Option<String>) {
+        self.metering.store(active, Ordering::SeqCst);
+        if let Ok(mut guard) = self.meter_device.lock() {
+            *guard = device_id;
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<AudioMonitorUpdate> {
+        self.update_rx.try_recv().ok()
+    }
+}
+
+impl Drop for AudioMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +441,7 @@ fn render_tone(
     duration_secs: f32,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let _com = ComGuard::init(COINIT_MULTITHREADED)?;
+    ensure_com_initialized_with(COINIT_MULTITHREADED)?;
     let enumerator = enumerator()?;
     let device = match device_id {
         Some(id) => unsafe { enumerator.GetDevice(&HSTRING::from(id)) }
@@ -356,6 +493,7 @@ fn render_tone(
         .map_err(|error| format!("Could not get the render client: {error}"))?;
     let buffer_frames = unsafe { client.GetBufferSize() }
         .map_err(|error| format!("Could not read the audio buffer size: {error}"))?;
+
     let spec = ToneSpec::new(
         frequency_hz,
         duration_secs.max(0.05),
@@ -376,11 +514,39 @@ fn render_tone(
         sample_kind,
         &spec,
         stop,
-    );
+    )
+    // On normal completion let the endpoint drain its queued frames so the
+    // tail of the tone is not cut off. A user stop request cancels immediately.
+    .and_then(|()| drain_queued_audio(&client, stop, DRAIN_TIMEOUT));
 
     let _ = unsafe { client.Stop() };
     let _ = unsafe { client.Reset() };
     result
+}
+
+/// Waits for the WASAPI endpoint buffer to drain, canceling immediately when a
+/// stop is requested.
+fn drain_queued_audio(
+    client: &IAudioClient,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let padding = unsafe { client.GetCurrentPadding() }.map_err(|error| {
+            format!("Could not read audio buffer padding while draining: {error}")
+        })?;
+        if !should_continue_drain(
+            stop.load(Ordering::SeqCst),
+            padding,
+            started.elapsed(),
+            timeout,
+        ) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,6 +667,66 @@ fn fill_buffer(
                 }
             }
             offset += bytes_per_sample;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows audio output device"]
+    fn hardware_test_tone_completes_without_error() {
+        let player = play_test_tone(None, 440.0, 0.25, true, true, 0.3).expect("tone start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !player.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(player.is_finished(), "tone did not finish within timeout");
+        assert_eq!(player.take_error(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows audio output device"]
+    fn hardware_test_user_stop_is_prompt() {
+        let mut player = play_test_tone(None, 440.0, 0.25, false, true, 1.5).expect("tone start");
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        player.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(player.take_error(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows audio input device"]
+    fn hardware_test_microphone_peak_reads_value() {
+        let inputs = list_input_devices().expect("input endpoints");
+        if let Some(device) = inputs
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| inputs.first())
+        {
+            let peak = get_microphone_peak(&device.id).expect("peak read");
+            assert!((0.0..=1.0).contains(&peak));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows Core Audio endpoints"]
+    fn hardware_test_endpoint_volume_read() {
+        let outputs = list_output_devices().expect("output endpoints");
+        if let Some(device) = outputs
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| outputs.first())
+        {
+            let volume = get_device_volume(&device.id).expect("volume read");
+            assert!((0.0..=1.0).contains(&volume));
         }
     }
 }

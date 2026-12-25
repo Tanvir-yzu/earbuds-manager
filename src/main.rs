@@ -4,6 +4,7 @@ mod battery;
 mod config;
 mod devices;
 mod logging;
+mod tasks;
 
 use app::ui::EarbudsApp;
 

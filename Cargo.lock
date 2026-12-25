@@ -894,6 +894,7 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui",
+ "futures-util",
  "tokio",
  "windows 0.61.3",
  "windows-collections",

@@ -10,6 +10,29 @@
 
 pub const NO_PROTOCOL_REASON: &str = "No documented control protocol is implemented for this device; hardware controls are disabled.";
 
+/// QCY MeloBuds (including MeloBuds N20) uses a proprietary BLE protocol.
+/// Research found only community reverse-engineering efforts for some other QCY
+/// models (not a publicly documented or authorized MeloBuds N20 specification),
+/// and this PC's MeloBuds N20 exposes no reachable BLE GATT service while
+/// connected over Classic Bluetooth. Commands therefore stay disabled rather
+/// than sending unverified writes.
+pub const QCY_MELOBUDS_REASON: &str = "QCY MeloBuds N20: no publicly documented or authorized control protocol (separate L/R/case battery, ANC, transparency, EQ, touch) is implemented; hardware controls are disabled. Community projects cover other QCY models only and could not be verified on this device.";
+
+/// Adapter placeholder for the QCY MeloBuds family. It identifies the device
+/// and documents why controls are unavailable; it deliberately exposes no
+/// command implementation until a verified protocol is available.
+pub struct QcyMeloBudsAdapter;
+
+impl DeviceAdapter for QcyMeloBudsAdapter {
+    fn id(&self) -> &'static str {
+        "qcy-melobuds"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub anc: bool,
@@ -75,6 +98,18 @@ const KNOWN_BRANDS: &[(&str, &str)] = &[
 /// Resolves the display profile for a device name.
 pub fn profile_for(device_name: &str) -> DeviceProfile {
     let lower = device_name.to_lowercase();
+
+    if lower.contains("qcy") && lower.contains("melobuds") {
+        let adapter = QcyMeloBudsAdapter;
+        return DeviceProfile {
+            adapter: adapter.id(),
+            brand: "QCY".to_string(),
+            model: device_name.trim().to_string(),
+            capabilities: adapter.capabilities(),
+            reason: QCY_MELOBUDS_REASON,
+        };
+    }
+
     let adapter = GenericAdapter;
 
     for (needle, brand) in KNOWN_BRANDS {
@@ -106,8 +141,20 @@ mod tests {
     fn detects_known_brand_from_name() {
         let profile = profile_for("QCY MeloBuds N20 王唐伟");
         assert_eq!(profile.brand, "QCY");
-        assert_eq!(profile.adapter, "generic");
+        assert_eq!(profile.adapter, "qcy-melobuds");
         assert_eq!(profile.model, "QCY MeloBuds N20 王唐伟");
+        assert_eq!(profile.reason, QCY_MELOBUDS_REASON);
+        assert!(!profile.capabilities.anc);
+        assert!(!profile.capabilities.equalizer);
+        assert!(!profile.capabilities.touch_controls);
+    }
+
+    #[test]
+    fn qcy_non_melobuds_uses_generic_adapter() {
+        let profile = profile_for("QCY T13");
+        assert_eq!(profile.brand, "QCY");
+        assert_eq!(profile.adapter, "generic");
+        assert_eq!(profile.reason, NO_PROTOCOL_REASON);
     }
 
     #[test]

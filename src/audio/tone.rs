@@ -1,6 +1,19 @@
 //! Pure test-tone signal generation shared by the WASAPI renderer and tests.
 
 use std::f32::consts::TAU;
+use std::time::Duration;
+
+/// Decides whether WASAPI should keep draining queued frames after the tone
+/// has been fully written. Stops draining immediately on a user stop request,
+/// once the endpoint buffer is empty, or when the drain timeout elapses.
+pub fn should_continue_drain(
+    stop_requested: bool,
+    padding_frames: u32,
+    elapsed: Duration,
+    timeout: Duration,
+) -> bool {
+    !stop_requested && padding_frames > 0 && elapsed < timeout
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ToneSpec {
@@ -130,5 +143,60 @@ mod tests {
                 assert!((-1.0..=1.0).contains(&value));
             }
         }
+    }
+
+    #[test]
+    fn drain_continues_while_frames_are_queued() {
+        let timeout = Duration::from_secs(2);
+        assert!(should_continue_drain(
+            false,
+            480,
+            Duration::from_millis(10),
+            timeout
+        ));
+    }
+
+    #[test]
+    fn drain_stops_when_buffer_is_empty() {
+        let timeout = Duration::from_secs(2);
+        assert!(!should_continue_drain(
+            false,
+            0,
+            Duration::from_millis(10),
+            timeout
+        ));
+    }
+
+    #[test]
+    fn drain_stops_immediately_on_user_stop() {
+        let timeout = Duration::from_secs(2);
+        assert!(!should_continue_drain(
+            true,
+            480,
+            Duration::from_millis(10),
+            timeout
+        ));
+    }
+
+    #[test]
+    fn drain_stops_at_timeout_even_if_device_reports_padding() {
+        let timeout = Duration::from_secs(2);
+        assert!(!should_continue_drain(false, 480, timeout, timeout));
+        assert!(!should_continue_drain(
+            false,
+            480,
+            Duration::from_secs(3),
+            timeout
+        ));
+    }
+
+    #[test]
+    fn tone_reaches_full_length_for_playback_lifecycle() {
+        let spec = ToneSpec::new(440.0, 1.5, 0.25, true, true, 48_000.0);
+        assert_eq!(spec.total_frames, 72_000);
+        assert!(spec.fade_frames > 0);
+        let last_frame = spec.total_frames - 1;
+        // Envelope reaches zero at the final frame (no click on completion).
+        assert_eq!(spec.envelope(last_frame), 0.0);
     }
 }
